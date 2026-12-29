@@ -14,7 +14,6 @@ import Network.HTTP.Client
 import Network.HTTP.Types
 import qualified OpenAI.Batch as B
 import OpenAI.Batch.Client.Internal
-import System.Timeout (timeout)
 
 createBatch :: Client -> B.CreateBatch -> IO (Either ClientError B.Batch)
 createBatch client body
@@ -73,14 +72,14 @@ pollBatch :: Client -> B.BatchId -> PollOptions -> IO (Either ClientError B.Batc
 pollBatch client bid options
   | deadlineMicros options <= 0 || intervalMicros options <= 0 =
       pure (Left (InvalidInput "poll deadline and interval must be positive"))
-  | otherwise = maybe (Left PollTimedOut) id <$> timeout (deadlineMicros options) poll
+  | otherwise = withPollDeadline (deadlineMicros options) client poll
   where
-    poll = do
-      result <- retrieveBatch client bid
+    poll pollingClient = do
+      result <- retrieveBatch pollingClient bid
       case result of
         Right job
           | B.batchId job /= bid -> pure (Left (InvalidResponse "unexpected batch ID during poll"))
           | B.status job `elem` [B.Validating, B.InProgress, B.Finalizing, B.Cancelling] ->
-              threadDelay (intervalMicros options) >> poll
+              threadDelay (intervalMicros options) >> poll pollingClient
           | B.UnknownStatus _ <- B.status job -> pure (Left (InvalidResponse "unknown batch status during poll"))
         _ -> pure result

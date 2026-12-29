@@ -163,6 +163,20 @@ jobsSpec withPeer withShortTimeout = describe "Batch job transport" $ do
       timeout 2000000 (pollBatch client (B.BatchId "j") (PollOptions 5000000 1000))
         `shouldReturn` Just (Left RequestTimedOut)
 
+  it "uses PollTimedOut when the poll deadline expires before headers arrive" $ do
+    let peer _ respond = threadDelay 500000 >> respond (json (job "j" "completed" []))
+    withPeer peer $ \client ->
+      timeout 2000000 (pollBatch client (B.BatchId "j") (PollOptions 100000 1000))
+        `shouldReturn` Just (Left PollTimedOut)
+
+  it "returns the full rate-limit error when its body completes before the poll deadline" $ do
+    let body = "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\",\"code\":null,\"param\":null}}"
+        detail = R.mkErrorResponse (R.mkError Nothing "slow down" Nothing "rate_limit_error")
+        peer _ respond = respond (W.responseLBS status429 [("x-request-id","req-complete")] body)
+    withPeer peer $ \client ->
+      pollBatch client (B.BatchId "j") (PollOptions 2000000 1000)
+        `shouldReturn` Left (HttpError 429 (Just "req-complete") (Just detail))
+
   it "rejects invalid input before sending and rejects malformed success replies" $ do
     calls <- newIORef (0 :: Int)
     let peer _ respond = modifyIORef' calls (+1) >> respond (json Null)
@@ -184,14 +198,18 @@ jobsSpec withPeer withShortTimeout = describe "Batch job transport" $ do
         `shouldReturn` Just (Left PollTimedOut)
     readIORef count `shouldReturn` 1
 
-  forM_ [False,True] $ \cancel ->
-    it (if cancel then "propagates caller interruption and closes the stalled socket"
-                  else "bounds a stalled retrieval and closes its socket") $ do
+  let stalls =
+        [ ("stalled success", "200 OK", [], PollTimedOut)
+        , ("stalled rate limit", "429 Too Many Requests", ["x-request-id: req-stalled"], HttpError 429 (Just "req-stalled") Nothing)
+        ]
+  forM_ stalls $ \(scenario, status, headers, deadlineError) -> forM_ [False,True] $ \cancel ->
+    it ((if cancel then "propagates caller interruption" else "returns the deadline diagnostic")
+        ++ " and closes the socket for a " ++ scenario) $ do
       started <- newEmptyMVar
       closed <- newEmptyMVar
       finished <- newEmptyMVar
       let peer _ respond = respond $ W.responseRaw (\receive send -> do
-            send "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{"
+            send (BS.intercalate "\r\n" (["HTTP/1.1 " <> status, "Content-Length: 1000"] ++ headers ++ ["", "{"]))
             putMVar started ()
             receive >>= putMVar closed) (W.responseLBS status500 [] "")
       withPeer peer $ \client -> do
@@ -200,7 +218,7 @@ jobsSpec withPeer withShortTimeout = describe "Batch job transport" $ do
         timeout 2000000 (takeMVar started) `shouldReturn` Just ()
         if cancel then killThread tid else pure ()
         timeout 2000000 (takeMVar finished) `shouldReturn`
-          Just (if cancel then Left ThreadKilled else Right (Left PollTimedOut))
+          Just (if cancel then Left ThreadKilled else Right (Left deadlineError))
         timeout 2000000 (takeMVar closed) `shouldReturn` Just BS.empty
 
 invalidReply :: Either ClientError a -> Bool

@@ -48,7 +48,10 @@ An invalid continuation yields `InvalidResponse`.
 then at one-second intervals, with a 30-second budget for the whole operation.
 It returns the completed, failed, expired or cancelled job, preserving service
 diagnostics and partial file IDs. An unknown status yields `InvalidResponse`.
-Budget exhaustion yields `PollTimedOut`. HTTP transport timeouts yield
+If the poll deadline expires while reading an HTTP error body, the result
+retains the received status and optional request ID in `HttpError`. A deadline
+before error headers arrive, during a successful retrieval, or during a sleep
+yields `PollTimedOut`. HTTP transport timeouts yield
 `RequestTimedOut`. Rate limits and cancellation conflicts carry the HTTP status
 and any request ID. Caller cancellation propagates and releases the connection.
 
