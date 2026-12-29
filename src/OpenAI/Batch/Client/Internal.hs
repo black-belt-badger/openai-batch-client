@@ -7,7 +7,7 @@ import Data.Aeson (decodeStrict')
 import qualified Data.ByteString as BS
 import Network.HTTP.Client
 import Network.HTTP.Client.TLS (tlsManagerSettings)
-import Network.HTTP.Types (hAuthorization, statusCode, statusIsSuccessful)
+import Network.HTTP.Types (Status, hAuthorization, statusCode, statusIsSuccessful)
 import qualified OpenAI.Responses as R
 
 data Client = Client Manager BS.ByteString
@@ -27,8 +27,8 @@ newClient key = do
 newClientWithManager :: Manager -> BS.ByteString -> Client
 newClientWithManager = Client
 
-send :: Client -> (Request -> IO Request) -> IO (Either ClientError BS.ByteString)
-send (Client manager key) prepare = exchange `catch` transportFailure
+send :: Client -> (Status -> Bool) -> (Request -> IO Request) -> IO (Either ClientError BS.ByteString)
+send (Client manager key) allowStatus prepare = exchange `catch` transportFailure
   where
     exchange = do
       base <- parseRequest "https://api.openai.com"
@@ -37,17 +37,19 @@ send (Client manager key) prepare = exchange `catch` transportFailure
         , redirectCount = 0
         , checkResponse = \_ _ -> pure ()
         }
-      withResponse request manager $ \reply -> do
-        let status = responseStatus reply
-            readBytes = BS.concat <$> brConsume (responseBody reply)
-            httpError = HttpError (statusCode status) (lookup "x-request-id" (responseHeaders reply))
-        if statusIsSuccessful status
-          then Right <$> readBytes
-          else do
-            -- Headers remain authoritative even when the error body is interrupted.
-            let interrupted :: HttpException -> IO (Maybe R.ErrorResponse)
-                interrupted _ = pure Nothing
-            detail <- (decodeStrict' <$> readBytes) `catch` interrupted
-            pure (Left (httpError detail))
+      withResponse request manager readReply
+    readReply reply
+      | not (allowStatus status) = pure (Left (httpError Nothing))
+      | statusIsSuccessful status = Right <$> readBytes
+      | otherwise = do
+          -- Headers remain authoritative even when the error body is interrupted.
+          let interrupted :: HttpException -> IO (Maybe R.ErrorResponse)
+              interrupted _ = pure Nothing
+          detail <- (decodeStrict' <$> readBytes) `catch` interrupted
+          pure (Left (httpError detail))
+      where
+        status = responseStatus reply
+        readBytes = BS.concat <$> brConsume (responseBody reply)
+        httpError = HttpError (statusCode status) (lookup "x-request-id" (responseHeaders reply))
     transportFailure :: HttpException -> IO (Either ClientError BS.ByteString)
     transportFailure _ = pure (Left TransportError)

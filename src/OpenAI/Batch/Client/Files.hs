@@ -3,7 +3,8 @@ module OpenAI.Batch.Client.Files
   ( uploadBatchInput, uploadBatchInputWithExpiry, getFileContent ) where
 
 import Control.Monad (unless, when)
-import Data.Aeson (eitherDecodeStrict', withObject, (.:))
+import Data.Aeson (Value(String), eitherDecodeStrict', withObject, (.:))
+import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseEither)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B
@@ -13,7 +14,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Network.HTTP.Client (Request(..), RequestBody(RequestBodyBS))
 import Network.HTTP.Client.MultipartFormData
   (Part, formDataBody, partBS, partContentType, partFileRequestBody)
-import Network.HTTP.Types (hAccept, methodPost, urlEncode)
+import Network.HTTP.Types (hAccept, methodPost, statusCode, urlEncode)
 import OpenAI.Batch (FileId(..))
 import OpenAI.Batch.Client.Internal
 
@@ -35,7 +36,7 @@ upload client expiry name bytes
   | otherwise = do
       let file = (partFileRequestBody "file" name (RequestBodyBS bytes))
             { partContentType = Just "application/octet-stream" }
-      reply <- send client $ \req -> formDataBody (partBS "purpose" "batch" : file : expiry)
+      reply <- send client (const True) $ \req -> formDataBody (partBS "purpose" "batch" : file : expiry)
         req { method = methodPost, path = "/v1/files" }
       pure $ reply >>= \body -> case eitherDecodeStrict' body >>= parseEither uploadedId of
         Left err -> Left (InvalidResponse err)
@@ -45,6 +46,7 @@ upload client expiry name bytes
     uploadedId = withObject "uploaded file" $ \o -> do
       kind <- o .: "object"
       unless (kind == ("file" :: T.Text)) (fail "expected a file object")
+      when (KM.lookup "status" o == Just (String "error")) (fail "uploaded file has status error")
       fileId@(FileId value) <- o .: "id"
       when (T.null value) (fail "empty uploaded file ID")
       pure fileId
@@ -53,7 +55,7 @@ upload client expiry name bytes
 getFileContent :: Client -> FileId -> IO (Either ClientError BS.ByteString)
 getFileContent client (FileId value)
   | T.null value = pure (Left (InvalidInput "empty file ID"))
-  | otherwise = send client $ \req -> pure req
+  | otherwise = send client ((/= 206) . statusCode) $ \req -> pure req
       { path = "/v1/files/" <> segment <> "/content"
       , requestHeaders = (hAccept, "application/octet-stream") : requestHeaders req
       }

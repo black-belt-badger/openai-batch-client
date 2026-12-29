@@ -22,11 +22,14 @@ Construct a client with `newClient apiKey`. Pass the bytes from
 and bytes with multipart purpose `batch`. To set expiry on the input file, use
 `uploadBatchInputWithExpiry client seconds filename bytes` (3,600–2,592,000
 seconds from creation). Filenames are plain names, without path separators,
-double quotes or control characters.
+double quotes or control characters. An upload reply with file status `error`
+returns `InvalidResponse` before the file ID can reach Batch create.
 
 Use `getFileContent` with each returned output or error ID. A successful empty
 file is `Right BS.empty`. The client buffers the entire file, preserving its
-bytes for the caller's JSONL decoder. A non-success status gives `HttpError`
+bytes for the caller's JSONL decoder. An unsolicited HTTP 206 returns
+`HttpError 206` with the optional request ID, even if the partial body contains
+a complete JSONL row. A non-success status gives `HttpError`
 with the status, optional request ID and optional parsed service error.
 Transport failures and invalid upload replies have separate error constructors.
 

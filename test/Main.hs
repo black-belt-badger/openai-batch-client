@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 import Control.Monad (forM_)
 import Data.Aeson (Value(String), eitherDecodeStrict', object, (.=))
+import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (byteString)
 import qualified Data.ByteString.Lazy as LBS
@@ -75,6 +76,13 @@ main = hspec $ do
         uploadBatchInputWithExpiry client 3599 "in.jsonl" jsonl >>= (`shouldSatisfy` invalidInput)
         uploadBatchInput client "bad\r\nname" jsonl >>= (`shouldSatisfy` invalidInput)
       readIORef seen `shouldReturn` [sort [("purpose","batch"),("expires_after[anchor]","created_at"),("expires_after[seconds]","3600")]]
+    it "blocks the create handoff when a 200 upload reply explicitly reports file status error" $ do
+      let failed = "{\"object\":\"file\",\"id\":\"file-err\",\"purpose\":\"batch\",\"bytes\":null,\"created_at\":1,\"filename\":\"in.jsonl\",\"status\":\"error\"}"
+      withPeer (reply (W.responseLBS status200 [(hContentType,"application/json")] failed)) $ \client ->
+        forM_ [uploadBatchInput client, uploadBatchInputWithExpiry client 3600] $ \upload -> do
+          uploaded <- upload "in.jsonl" jsonl
+          let create fid = B.encodeCreate (B.CreateBatch fid Nothing Nothing)
+          fmap create uploaded `shouldSatisfy` invalidResponse
     it "rejects a successful upload reply without a usable file ID" $
       forM_ ["{}", "{\"object\":\"file\",\"id\":\"\"}", "{\"object\":\"batch\",\"id\":\"unexpected\"}"] $ \bad ->
         withPeer (reply (W.responseLBS status200 [] bad)) $ \client ->
@@ -113,6 +121,18 @@ main = hspec $ do
         bytes <- either (fail . show) pure downloaded
         J.decodeResults bytes `shouldBe` Right
           [J.ResultRow "row-2" (J.CustomId "blue") (J.RequestFailure "batch_expired" "window expired")]
+    it "rejects an unsolicited 206 even when its prefix is a complete JSONL row" $ do
+      let row = "{\"id\":\"r\",\"custom_id\":\"a\",\"response\":null,\"error\":{\"code\":\"batch_expired\",\"message\":\"expired\"}}\n"
+          n = BS.length row
+          range = B8.pack ("bytes 0-" ++ show (n - 1) ++ "/" ++ show (2 * n))
+          headers = [(hContentRange,range),("x-request-id","req-partial")]
+          peer req respond = case lookup hRange (W.requestHeaders req) of
+            Nothing -> respond (W.responseLBS status206 headers (LBS.fromStrict row))
+            Just _ -> respond (W.responseLBS status400 [] "unexpected Range")
+      J.decodeResults row `shouldBe` Right
+        [J.ResultRow "r" (J.CustomId "a") (J.RequestFailure "batch_expired" "expired")]
+      withPeer peer $ \client -> getFileContent client (B.FileId "file-partial")
+        `shouldReturn` Left (HttpError 206 (Just "req-partial") Nothing)
     it "reports an interrupted success body as a transport failure" $
       withPeer (reply (shortReply "200 OK")) $ \client ->
         timeout 5000000 (getFileContent client (B.FileId "cut")) `shouldReturn` Just (Left TransportError)
