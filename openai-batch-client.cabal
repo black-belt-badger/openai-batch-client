@@ -1,0 +1,27 @@
+cabal-version: 3.0
+name: openai-batch-client
+version: 0.1.0.0
+synopsis: HTTP transport for OpenAI Batch files
+license: MIT
+license-file: LICENSE
+build-type: Simple
+
+common settings
+  default-language: Haskell2010
+  ghc-options: -Wall -Werror
+  build-depends: base >=4.20 && <5, aeson, bytestring, http-client, http-types,
+                 openai-batch-api ==0.1.0.0, openai-responses-api ==0.1.0.0, text
+
+library
+  import: settings
+  hs-source-dirs: src
+  exposed-modules: OpenAI.Batch.Client, OpenAI.Batch.Client.Files
+  other-modules: OpenAI.Batch.Client.Internal
+  build-depends: http-client-tls
+
+test-suite loopback
+  import: settings
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: Main.hs
+  build-depends: openai-batch-client, hspec, wai, wai-extra, warp
