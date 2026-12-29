@@ -1,7 +1,7 @@
 cabal-version: 3.0
 name: openai-batch-client
 version: 0.1.0.0
-synopsis: HTTP transport for OpenAI Batch files
+synopsis: HTTP transport for OpenAI Batch jobs and files
 license: MIT
 license-file: LICENSE
 build-type: Simple
@@ -15,13 +15,14 @@ common settings
 library
   import: settings
   hs-source-dirs: src
-  exposed-modules: OpenAI.Batch.Client, OpenAI.Batch.Client.Files
+  exposed-modules: OpenAI.Batch.Client, OpenAI.Batch.Client.Files, OpenAI.Batch.Client.Jobs
   other-modules: OpenAI.Batch.Client.Internal
-  build-depends: http-client-tls
+  build-depends: containers, http-client-tls
 
 test-suite loopback
   import: settings
   type: exitcode-stdio-1.0
   hs-source-dirs: test
   main-is: Main.hs
+  other-modules: JobsSpec
   build-depends: openai-batch-client, hspec, wai, wai-extra, warp
