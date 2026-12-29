@@ -1,17 +1,19 @@
 # openai-batch-client
 
-Upload a Batch JSONL input file and retrieve the bytes of a Batch output or
-error file. The package uses the `FileId` type from `openai-batch-api`.
+Submit, retrieve, list and cancel Responses batches. Upload JSONL input and
+download output or error files using the types from `openai-batch-api`.
 
 ```haskell
 import qualified Data.ByteString as BS
 import qualified OpenAI.Batch as Batch
 import OpenAI.Batch.Client
 
-upload :: Client -> BS.ByteString -> IO (Either ClientError Batch.CreateBatch)
-upload client jsonl = do
+submit :: Client -> BS.ByteString -> IO (Either ClientError Batch.Batch)
+submit client jsonl = do
   file <- uploadBatchInput client "requests.jsonl" jsonl
-  pure (fmap (\fid -> Batch.CreateBatch fid Nothing Nothing) file)
+  case file of
+    Left err -> pure (Left err)
+    Right fid -> createBatch client (Batch.CreateBatch fid Nothing Nothing)
 
 downloadOutput :: Client -> Batch.Batch -> IO (Maybe (Either ClientError BS.ByteString))
 downloadOutput client job = traverse (getFileContent client) (Batch.outputFileId job)
@@ -32,6 +34,23 @@ bytes for the caller's JSONL decoder. An unsolicited HTTP 206 returns
 a complete JSONL row. A non-success status gives `HttpError`
 with the status, optional request ID and optional parsed service error.
 Transport failures and invalid upload replies have separate error constructors.
+
+Use `retrieveBatch` and `cancelBatch` with the returned `Batch.batchId`. Both
+return the service job, including any partial result file IDs. A dropped
+create reply leaves submission uncertain. The transport disables automatic
+POST retries on pooled connections.
+
+`listBatches` fetches one page. `listAllBatches client (Batch.ListOptions Nothing
+(Just 50))` follows continuation cursors and returns jobs in service order.
+An invalid continuation yields `InvalidResponse`.
+
+`pollBatch client bid (PollOptions 30000000 1000000)` checks immediately and
+then at one-second intervals, with a 30-second budget for the whole operation.
+It returns the completed, failed, expired or cancelled job, preserving service
+diagnostics and partial file IDs. An unknown status yields `InvalidResponse`.
+Budget exhaustion yields `PollTimedOut`. HTTP transport timeouts yield
+`RequestTimedOut`. Rate limits and cancellation conflicts carry the HTTP status
+and any request ID. Caller cancellation propagates and releases the connection.
 
 Run `stack test`. With dependencies cached on Linux, run all tests over loopback
 in an isolated network namespace:

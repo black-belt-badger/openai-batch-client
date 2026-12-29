@@ -10,11 +10,10 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B
 import Data.Char (isControl)
 import qualified Data.Text as T
-import Data.Text.Encoding (encodeUtf8)
 import Network.HTTP.Client (Request(..), RequestBody(RequestBodyBS))
 import Network.HTTP.Client.MultipartFormData
   (Part, formDataBody, partBS, partContentType, partFileRequestBody)
-import Network.HTTP.Types (hAccept, methodPost, statusCode, urlEncode)
+import Network.HTTP.Types (hAccept, methodPost, statusCode)
 import OpenAI.Batch (FileId(..))
 import OpenAI.Batch.Client.Internal
 
@@ -56,11 +55,6 @@ getFileContent :: Client -> FileId -> IO (Either ClientError BS.ByteString)
 getFileContent client (FileId value)
   | T.null value = pure (Left (InvalidInput "empty file ID"))
   | otherwise = send client ((/= 206) . statusCode) $ \req -> pure req
-      { path = "/v1/files/" <> segment <> "/content"
+      { path = "/v1/files/" <> encodeSegment value <> "/content"
       , requestHeaders = (hAccept, "application/octet-stream") : requestHeaders req
       }
-  where
-    segment = case value of
-      "." -> "%2E"
-      ".." -> "%2E%2E"
-      _ -> urlEncode True (encodeUtf8 value)
