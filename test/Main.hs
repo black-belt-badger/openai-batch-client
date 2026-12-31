@@ -126,6 +126,15 @@ main = hspec $ do
         bytes <- either (fail . show) pure downloaded
         J.decodeResults bytes `shouldBe` Right
           [J.ResultRow "row-2" (J.CustomId "blue") (J.RequestFailure "batch_expired" "window expired")]
+    it "leaves a malformed result row intact for the pinned JSONL decoder" $ do
+      let record = "{\"id\":\"row-1\",\"custom_id\":\"blue\",\"response\":null,\"error\":{\"code\":\"batch_expired\",\"message\":\"window expired\"}}\n{\n"
+      withPeer (reply (W.responseLBS status200 [(hContentType,"application/octet-stream")] record)) $ \client -> do
+        downloaded <- getFileContent client (B.FileId "file-errors")
+        bytes <- either (fail . show) pure downloaded
+        bytes `shouldBe` LBS.toStrict record
+        case J.decodeResults bytes of
+          Left rowError -> J.errorLine rowError `shouldBe` 2
+          Right rows -> expectationFailure ("accepted malformed result rows: " ++ show rows)
     it "rejects an unsolicited 206 even when its prefix is a complete JSONL row" $ do
       let row = "{\"id\":\"r\",\"custom_id\":\"a\",\"response\":null,\"error\":{\"code\":\"batch_expired\",\"message\":\"expired\"}}\n"
           n = BS.length row

@@ -61,3 +61,47 @@ in an isolated network namespace:
 ```sh
 unshare -Urn sh -ec 'ip link set lo up; stack --system-ghc --no-install-ghc --lock-file error-on-write test'
 ```
+
+## Verify the source archive
+
+Batch Client 0.2.0.0 expects both API packages in the 0.2 series. Stack pins
+[Batch API](https://github.com/black-belt-badger/openai-batch-api/tree/7e29e8c6c2d16728a577c387000bae550e3a2c48)
+and [Responses API](https://github.com/black-belt-badger/openai-responses-api/tree/cd2193565f5e5a65803978e956c91f1580c418f4)
+and enables warnings as errors. A normal Cabal build uses `-Wall`; pass
+`-fstrict` to enable `-Werror`.
+
+Use GHC 9.10.3, a cached Cabal index and cached third-party dependencies. In
+the checkout, run `cabal check` and `cabal sdist --output-directory "$release_dir"`
+with `release_dir` set to a fresh absolute directory outside the checkout.
+Unpack the client archive there and copy the two accepted API tarballs into the
+same directory. Check their SHA-256 values before building.
+
+```text
+a3c8390412b59e7ac2e1180cce94df2efe33482edcba2e9cc04a245c9b73cdf4  openai-batch-api-0.2.0.0.tar.gz
+504f287e4489fd6388d0e899a7b739d4b7a7ba16611be72691e82970652a0e52  openai-responses-api-0.2.0.0.tar.gz
+```
+
+Create `cabal.project` in the release directory with these package inputs.
+
+```cabal
+packages: openai-batch-client-0.2.0.0/
+          openai-batch-api-0.2.0.0.tar.gz
+          openai-responses-api-0.2.0.0.tar.gz
+```
+
+With access to the package index, stage any missing third-party tarballs
+using `cabal build --only-download openai-batch-client:test:loopback`. Then
+run the following from the release directory in a network namespace with only
+loopback enabled. The loopback suite checks
+the Files adapter, pagination, deadlines, cancellation, submission without
+replay and malformed JSONL. The archive includes the MIT license, README,
+public modules and self-contained test sources.
+
+```sh
+unshare -Urn env -u OPENAI_API_KEY -u OPENAI_RUN_LIVE sh -ec '
+  ip link set lo up
+  cabal build openai-batch-client:lib:openai-batch-client
+  cabal test openai-batch-client:test:loopback --test-show-details=direct
+  cabal haddock openai-batch-client:lib:openai-batch-client
+'
+```
