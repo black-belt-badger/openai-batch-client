@@ -39,6 +39,7 @@ library
 
 test-suite loopback
   import: settings
+  ghc-options: -threaded
   type: exitcode-stdio-1.0
   hs-source-dirs: test
   main-is: Main.hs
