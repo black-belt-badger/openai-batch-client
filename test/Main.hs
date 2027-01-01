@@ -20,6 +20,7 @@ import qualified OpenAI.Responses as R
 import System.Timeout (timeout)
 import Test.Hspec
 import JobsSpec (jobsSpec)
+import RehearsalSpec (rehearsalSpec)
 
 -- Exercise the public client on real HTTP sockets; only redirect the origin.
 withPeer :: W.Application -> (Client -> IO a) -> IO a
@@ -27,14 +28,18 @@ withPeer = withPeerTimeout H.responseTimeoutDefault
 
 withPeerTimeout :: H.ResponseTimeout -> W.Application -> (Client -> IO a) -> IO a
 withPeerTimeout responseTimeout app action = testWithApplication (pure app) $ \port -> do
+  manager <- loopbackManager responseTimeout port
+  action (newClientWithManager manager "fixture-key")
+
+loopbackManager :: H.ResponseTimeout -> Int -> IO H.Manager
+loopbackManager responseTimeout port = do
   let redirect req
         | H.host req == "api.openai.com" && H.secure req =
             pure req {H.host = "127.0.0.1", H.secure = False, H.port = port}
         | H.host req == "127.0.0.1" && H.port req == port = pure req
         | otherwise = fail "unexpected origin"
-  manager <- H.newManager (H.managerSetProxy H.noProxy H.defaultManagerSettings)
+  H.newManager (H.managerSetProxy H.noProxy H.defaultManagerSettings)
     { H.managerModifyRequest = redirect, H.managerResponseTimeout = responseTimeout }
-  action (newClientWithManager manager "fixture-key")
 
 fileReply :: W.Response
 fileReply = W.responseLBS status200 [(hContentType,"application/json")]
@@ -46,6 +51,7 @@ jsonl = encodeUtf8 "{\"custom_id\":\"α\",\"method\":\"POST\",\"url\":\"/v1/resp
 main :: IO ()
 main = hspec $ do
   jobsSpec withPeer (withPeerTimeout (H.responseTimeoutMicro 150000))
+  rehearsalSpec (loopbackManager (H.responseTimeoutMicro 150000))
   describe "POST /v1/files" $ do
     it "sends multipart purpose, filename and exact JSONL bytes and hands the returned ID to create" $ do
       seen <- newIORef []

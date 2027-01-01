@@ -62,6 +62,36 @@ in an isolated network namespace:
 unshare -Urn sh -ec 'ip link set lo up; stack --system-ghc --no-install-ghc --lock-file error-on-write test'
 ```
 
+## Rehearse one capped Batch job offline
+
+The loopback suite includes the #6 candidate rehearsal. It submits one
+synthetic `/v1/responses` JSONL row with storage disabled and no tools.
+The test records the custom ID, correlation marker, request ceiling and
+deadline before upload. It records the uploaded file and the returned job ID
+before restarting with a fresh client. A create with an uncertain result
+leaves the receipt unresolved. A restart needs the recorded job ID and verifies
+the job, input file, endpoint and correlation marker before trusting any
+result files.
+
+The rehearsal caps the entire sequence at 12 requests and debits each
+attempt before sending it. It polls with the injected clock and explicit
+`retrieveBatch` calls. An unknown state, timeout or rate limit stops polling.
+Once a terminal job is confirmed, it fetches each distinct result file once.
+Success requires a completed job and a unique matching custom ID with a
+completed nested response. A cancelled job can still have partial results.
+
+The separate test-only DELETE operation uses the loopback peer and the
+confirmed job's input, output and error IDs. It deduplicates these IDs and
+requires the file discriminator, matching ID and `deleted: true`. A missing
+or mismatched response remains unresolved in the rehearsal outcome. The
+input fixture uses a 48-hour lifetime measured from file creation. The
+24-hour Batch completion window uses its own clock. [Batch guide](https://developers.openai.com/api/docs/guides/batch) · [File expiry](https://developers.openai.com/api/reference/resources/files/methods/create) · [File deletion](https://developers.openai.com/api/reference/resources/files/methods/delete)
+
+For hosted verification, the operator still needs a reviewed driver and
+separately approved request limits. Treat uncertain submission or cleanup as
+an unresolved operation in that handoff. Re-run the suite from the selected
+source archives before approving the hosted run.
+
 ## Verify the source archive
 
 Batch Client 0.2.0.0 expects both API packages in the 0.2 series. Stack pins
