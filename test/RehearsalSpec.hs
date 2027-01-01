@@ -4,7 +4,7 @@ module RehearsalSpec (rehearsalSpec) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (try)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.Aeson (Value(..), eitherDecode, encode, object, (.=))
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Pair)
@@ -32,7 +32,7 @@ import Test.Hspec
 import Text.Read (readMaybe)
 import qualified Data.ByteString.Lazy.Char8 as LazyChar8
 
-data Reply = JSON Status Value | FileContents LBS.ByteString | Dropped | TimedOut
+data Reply = JSON Status Value | FileContents LBS.ByteString | Dropped | TimedOut | Held
 type Route = (Method, [Text])
 type Script = [(Route, Reply)]
 
@@ -103,7 +103,12 @@ errorRow = "{\"id\":\"row-error\",\"custom_id\":\"row-only\",\"response\":null,\
 -- The script records all requests, including unwanted retries or guessed IDs.
 withScript :: (Int -> IO H.Manager) -> Script
            -> (FilePath -> IO Runtime -> IO [Wire] -> IO ()) -> IO ()
-withScript manager script test = withSystemTempDirectory "batch-rehearsal" $ \directory -> do
+withScript manager script = withObservedScript manager script (\_ _ -> pure ())
+
+withObservedScript :: (Int -> IO H.Manager) -> Script -> (FilePath -> Route -> IO ())
+                   -> (FilePath -> IO Runtime -> IO [Wire] -> IO ()) -> IO ()
+withObservedScript manager script observe test = withSystemTempDirectory "batch-rehearsal" $ \directory -> do
+  let receiptDirectory = directory </> "receipt"
   remaining <- newIORef script
   seen <- newIORef []
   let peer req respond = do
@@ -118,11 +123,13 @@ withScript manager script test = withSystemTempDirectory "batch-rehearsal" $ \di
             pure (body, [])
         atomicModifyIORef' seen $ \previous ->
           (Wire actual (lookup hAuthorization (W.requestHeaders req)) body params : previous, ())
+        observe receiptDirectory actual
         scripted <- atomicModifyIORef' remaining $ \expected -> case expected of
           (next, answer) : rest | next == actual -> (rest, Just answer)
           _ -> (expected, Nothing)
         case scripted of
           Just TimedOut -> threadDelay 500000 >> respond (W.responseLBS status200 [] "{}")
+          Just Held -> threadDelay 1500000 >> respond (W.responseLBS status200 [] "{}")
           answer -> respond $ case answer of
             Just (JSON status value) -> W.responseLBS status [(hContentType, "application/json")] (encode value)
             Just (FileContents bytes) -> W.responseLBS status200 [] bytes
@@ -134,7 +141,7 @@ withScript manager script test = withSystemTempDirectory "batch-rehearsal" $ \di
           let oneShot = shared {HTTP.mRetryableException = const False}
           pure (Runtime (C.newClientWithManager oneShot "fixture-key") (pure jobCreatedAt)
             (deleteOnLoopback oneShot port))
-    test (directory </> "receipt") fresh (reverse <$> readIORef seen)
+    test receiptDirectory fresh (reverse <$> readIORef seen)
   map fst <$> readIORef remaining `shouldReturn` []
 
 deleteOnLoopback :: H.Manager -> Int -> B.FileId -> IO (Either String Value)
@@ -153,9 +160,10 @@ deleteOnLoopback manager port (B.FileId name) = do
     Right reply
       | H.responseStatus reply == status200 -> eitherDecode (H.responseBody reply)
       | otherwise -> Left ("deletion HTTP " ++ show (statusCode (H.responseStatus reply)))
-rehearsalSpec :: (Int -> IO H.Manager) -> Spec
+rehearsalSpec :: (H.ResponseTimeout -> Int -> IO H.Manager) -> Spec
 rehearsalSpec manager = describe "offline candidate operator rehearsal" $ do
-  let run = withScript manager
+  let normalManager = manager (H.responseTimeoutMicro 150000)
+      run = withScript normalManager
       withStart script action = run (submitted ++ script) $ \directory fresh seen -> do
         starter <- fresh
         start settings starter directory `shouldReturn` Right batch
@@ -205,6 +213,25 @@ rehearsalSpec manager = describe "offline candidate operator rehearsal" $ do
              "completion_window" .= String "24h", "metadata" .= object ["rehearsal" .= marker settings],
              "output_expires_after" .= object ["anchor" .= String "created_at", "seconds" .= (172800 :: Int)]])
         _ -> expectationFailure "missing upload and create"
+  it "persists the debit and file claims before each transport reply" $ do
+    observations <- newIORef []
+    let observe directory actual =
+          when (actual `elem` [create,content output,deletion input,deletion output]) $ do
+            saved <- readReceipt directory
+            let snapshot r = (requestsLeft r, inputId r, jobId r, startedDownloads r, startedDeletions r)
+            modifyIORef' observations ((actual, snapshot <$> saved):)
+    withObservedScript normalManager
+      (submitted ++ [(retrieve, job "completed" ["output_file_id" .= output])] ++ finalFiles) observe $
+      \directory fresh _ -> do
+        runtime <- fresh
+        start settings runtime directory `shouldReturn` Right batch
+        restarted <- fresh
+        resume settings restarted directory `shouldReturn` Right outcome
+    reverse <$> readIORef observations `shouldReturn`
+      [(create, Right (10,Just input,Nothing,[],[])),
+       (content output, Right (8,Just input,Just batch,[output],[])),
+       (deletion input, Right (7,Just input,Just batch,[output],[input])),
+       (deletion output, Right (6,Just input,Just batch,[output],[output,input]))]
   it "keeps a dropped create unresolved across restart without resubmitting" $
     run (take 1 submitted ++ [(create, Dropped)]) $ \directory fresh seen -> do
       runtime <- fresh
@@ -220,19 +247,38 @@ rehearsalSpec manager = describe "offline candidate operator rehearsal" $ do
       LBS.writeFile (directory </> "receipt.json") "{truncated"
       resume settings runtime directory `shouldReturn` Left InvalidReceipt
       fmap route <$> seen `shouldReturn` [upload,create]
+  it "rejects a receipt that claims a known job but retains its entire starting budget" $
+    withStart [] $ \directory runtime seen -> do
+      saved <- readReceipt directory >>= either (fail . show) pure
+      LBS.writeFile (directory </> "receipt.json") (encode saved {requestsLeft = requestLimit settings})
+      resume settings runtime directory `shouldReturn` Left InvalidReceipt
+      fmap route <$> seen `shouldReturn` [upload,create]
   forM_ [("input_file_id" .= String "wrong"), ("id" .= String "wrong"),
          ("metadata" .= object ["rehearsal" .= String "wrong"])] $ \field ->
     it ("stops on the wrong job linkage: " ++ show field) $
       withStart [(retrieve, job "completed" [field])] $ \directory runtime seen -> do
         resume settings runtime directory `shouldReturn` Left JobMismatch
         fmap route <$> seen `shouldReturn` [upload,create,retrieve]
-  it "halts at the synthetic deadline without a second retrieve" $
-    withStart [(retrieve, job "in_progress" [])] $ \directory runtime seen -> do
-      ticks <- newIORef [deadline settings - 1, deadline settings]
-      let nextTick = atomicModifyIORef' ticks $ \xs -> case xs of
-            x:rest -> (rest,x)
-            [] -> ([],deadline settings)
-      resume settings runtime {clock = nextTick} directory `shouldReturn` Left DeadlineReached
+  it "leaves a retrieve unresolved if its completed reply arrives at the synthetic deadline" $ do
+    now <- newIORef (deadline settings - 1)
+    let advance _ actual =
+          if actual == retrieve then writeIORef now (deadline settings) else pure ()
+    withObservedScript normalManager (submitted ++ [(retrieve, job "completed" files)]) advance $
+      \directory fresh seen -> do
+        runtime <- fresh
+        start settings runtime directory `shouldReturn` Right batch
+        restarted <- fresh
+        resume settings restarted {clock = readIORef now} directory `shouldReturn` Left DeadlineReached
+        fmap jobId <$> readReceipt directory `shouldReturn` Right (Just batch)
+        fmap route <$> seen `shouldReturn` [upload,create,retrieve]
+  it "interrupts a held retrieve at the remaining deadline before the transport timeout" $
+    withScript (manager H.responseTimeoutNone) (submitted ++ [(retrieve, Held)]) $ \directory fresh seen -> do
+      runtime <- fresh
+      start settings runtime directory `shouldReturn` Right batch
+      restarted <- fresh
+      resume settings restarted {clock = pure (deadline settings - 1)} directory
+        `shouldReturn` Left DeadlineReached
+      fmap jobId <$> readReceipt directory `shouldReturn` Right (Just batch)
       fmap route <$> seen `shouldReturn` [upload,create,retrieve]
   it "halts at the persisted request ceiling without a second retrieve" $
     run (submitted ++ [(retrieve, job "in_progress" [])]) $ \directory fresh seen -> do
@@ -278,6 +324,16 @@ rehearsalSpec manager = describe "offline candidate operator rehearsal" $ do
         resume settings runtime directory `shouldReturn` failReason
         resume settings runtime directory `shouldReturn` Left (AlreadyAttempted output)
         fmap route <$> seen `shouldReturn` [upload,create,retrieve,content output,retrieve]
+  it "does not delete an input again after restarting with an unresolved deletion" $
+    run (submitted ++ [(retrieve, job "failed" []),(deletion input, Dropped),(retrieve, job "failed" [])]) $
+      \directory fresh seen -> do
+        runtime <- fresh
+        start settings runtime directory `shouldReturn` Right batch
+        resume settings runtime directory `shouldReturn`
+          Right (Outcome B.Failed False [(input, Left "deletion reply lost")])
+        restarted <- fresh
+        resume settings restarted directory `shouldReturn` Left (AlreadyAttempted input)
+        fmap route <$> seen `shouldReturn` [upload,create,retrieve,deletion input,retrieve]
   forM_ [("wrong reply ID", deleted errors), ("false receipt", ok ["object" .= String "file", "id" .= output,
            "deleted" .= False]), ("missed reply", Dropped), ("not found", JSON status404 Null),
            ("rate limit", JSON status429 Null)] $ \(label, answer) ->

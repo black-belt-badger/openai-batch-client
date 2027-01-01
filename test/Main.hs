@@ -51,7 +51,7 @@ jsonl = encodeUtf8 "{\"custom_id\":\"α\",\"method\":\"POST\",\"url\":\"/v1/resp
 main :: IO ()
 main = hspec $ do
   jobsSpec withPeer (withPeerTimeout (H.responseTimeoutMicro 150000))
-  rehearsalSpec (loopbackManager (H.responseTimeoutMicro 150000))
+  rehearsalSpec loopbackManager
   describe "POST /v1/files" $ do
     it "sends multipart purpose, filename and exact JSONL bytes and hands the returned ID to create" $ do
       seen <- newIORef []

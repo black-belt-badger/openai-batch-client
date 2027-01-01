@@ -27,6 +27,7 @@ import qualified OpenAI.Responses as R
 import System.Directory (createDirectory, renameFile)
 import System.FilePath ((</>))
 import System.IO.Error (tryIOError)
+import System.Timeout (timeout)
 
 data Settings = Settings
   { customId :: J.CustomId
@@ -100,8 +101,20 @@ debit runtime directory ref claim = do
   persist directory ref debited
   pure debited
 
-request :: IO (Either C.ClientError a) -> Driver a
-request = ExceptT . fmap (either (Left . RequestFailed) Right)
+withinDeadline :: Runtime -> Receipt -> IO a -> Driver a
+withinDeadline runtime receipt action = do
+  now <- liftIO (clock runtime)
+  let expires = receiptDeadline receipt
+      remaining = (toInteger expires - toInteger now) * 1000000
+  when (remaining <= 0) (throwE DeadlineReached)
+  result <- liftIO (timeout (fromInteger (min remaining (toInteger (maxBound :: Int)))) action)
+  finished <- liftIO (clock runtime)
+  when (finished >= expires) (throwE DeadlineReached)
+  maybe (throwE DeadlineReached) pure result
+
+request :: Runtime -> Receipt -> IO (Either C.ClientError a) -> Driver a
+request runtime receipt action =
+  withinDeadline runtime receipt action >>= either (throwE . RequestFailed) pure
 
 noClaim :: Receipt -> Either Stop Receipt
 noClaim = Right
@@ -115,13 +128,13 @@ start settings runtime directory = runExceptT $ do
         (requestLimit settings) Nothing Nothing [] []
   ref <- liftIO (newIORef empty)
   persist directory ref empty
-  _ <- debit runtime directory ref noClaim
-  fid <- request (C.uploadBatchInputWithExpiry (client runtime) 172800 "rehearsal.jsonl" bytes)
+  uploading <- debit runtime directory ref noClaim
+  fid <- request runtime uploading (C.uploadBatchInputWithExpiry (client runtime) 172800 "rehearsal.jsonl" bytes)
   uploaded <- liftIO (readIORef ref)
   persist directory ref uploaded {inputId = Just fid}
   submitting <- debit runtime directory ref noClaim
   -- With a spent create and no job ID, the receipt is deliberately unresolved.
-  job <- request (C.createBatch (client runtime)
+  job <- request runtime submitting (C.createBatch (client runtime)
     (B.CreateBatch fid (Just (Map.singleton "rehearsal" (marker settings))) (Just 172800)))
   unless (matches settings fid (B.batchId job) job) (throwE JobMismatch)
   persist directory ref submitting {jobId = Just (B.batchId job)}
@@ -147,7 +160,8 @@ resume settings runtime directory = runExceptT $ do
   (fid, bid) <- maybe (throwE CreateUnconfirmed) pure ((,) <$> inputId saved <*> jobId saved)
   let B.FileId fileName = fid
       B.BatchId batchName = bid
-  when (Text.null fileName || Text.null batchName) (throwE InvalidReceipt)
+  when (Text.null fileName || Text.null batchName || requestsLeft saved > requestLimit settings - 2)
+    (throwE InvalidReceipt)
   ref <- liftIO (newIORef saved)
   job <- poll ref fid bid
   let results = nub (catMaybes [B.outputFileId job, B.errorFileId job])
@@ -163,8 +177,8 @@ resume settings runtime directory = runExceptT $ do
   pure (Outcome (B.status job) complete removed)
   where
     poll ref fid bid = do
-      _ <- debit runtime directory ref noClaim
-      job <- request (C.retrieveBatch (client runtime) bid)
+      retrieving <- debit runtime directory ref noClaim
+      job <- request runtime retrieving (C.retrieveBatch (client runtime) bid)
       unless (matches settings fid bid job) (throwE JobMismatch)
       case B.status job of
         B.UnknownStatus status -> throwE (UnknownStatus status)
@@ -174,16 +188,16 @@ resume settings runtime directory = runExceptT $ do
         B.Cancelled -> pure job
         _ -> poll ref fid bid
     download ref fid = do
-      _ <- debit runtime directory ref $ \r -> do
+      fetching <- debit runtime directory ref $ \r -> do
         when (fid `elem` startedDownloads r) (Left (AlreadyAttempted fid))
         pure r {startedDownloads = fid : startedDownloads r}
-      bytes <- request (C.getFileContent (client runtime) fid)
+      bytes <- request runtime fetching (C.getFileContent (client runtime) fid)
       either (throwE . InvalidResults) pure (J.decodeResults bytes)
     remove ref owned fid = do
-      _ <- debit runtime directory ref $ \r -> do
+      deleting <- debit runtime directory ref $ \r -> do
         when (fid `elem` startedDeletions r) (Left (AlreadyAttempted fid))
         pure r {startedDeletions = fid : startedDeletions r}
-      result <- liftIO (confirmDeletion owned (deleteFile runtime) fid)
+      result <- withinDeadline runtime deleting (confirmDeletion owned (deleteFile runtime) fid)
       pure (fid, result)
 
 confirmDeletion :: Set.Set B.FileId -> (B.FileId -> IO (Either String Value)) -> B.FileId

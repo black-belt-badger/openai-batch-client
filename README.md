@@ -75,7 +75,9 @@ result files.
 
 The rehearsal caps the entire sequence at 12 requests and debits each
 attempt before sending it. It polls with the injected clock and explicit
-`retrieveBatch` calls. An unknown state, timeout or rate limit stops polling.
+`retrieveBatch` calls, limits every request to the remaining time, and
+discards replies that arrive at or after the deadline. An unknown state,
+timeout or rate limit stops polling.
 Once a terminal job is confirmed, it fetches each distinct result file once.
 Success requires a completed job and a unique matching custom ID with a
 completed nested response. A cancelled job can still have partial results.
